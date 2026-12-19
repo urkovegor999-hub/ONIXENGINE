@@ -1,0 +1,74 @@
+workflows:
+  build-apk:
+    name: Build ONYX APK from onyx-engine-v1.0.0-rebuild.zip
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      java: 17
+      android_sdk: latest
+      ndk: latest
+    scripts:
+      - name: Diagnose environment
+        script: |
+          set -e
+          echo "=== Java ==="
+          java -version || true
+          echo "=== Android SDK ==="
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          ls -la "$ANDROID_HOME" || true
+          echo "=== Gradle ==="
+          gradle -v || true
+
+      - name: Unzip and build APK
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+
+          ZIP_FILE="onyx-engine-v1.0.0-rebuild.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: $ZIP_FILE not found in repo root."
+            ls -la
+            exit 1
+          fi
+
+          echo "=== Unzipping $ZIP_FILE ==="
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -o "$ZIP_FILE" -d extracted
+
+          # На случай вложенных архивов внутри
+          for z in $(find extracted -name "*.zip"); do
+            echo "Unzipping nested $z"
+            unzip -o "$z" -d "$(dirname "$z")"
+          done
+
+          echo "=== Project structure (top 200 files) ==="
+          find extracted -maxdepth 5 -type f | head -n 200
+
+          GRADLE_FILE=$(find extracted -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "ERROR: settings.gradle not found inside $ZIP_FILE."
+            exit 1
+          fi
+
+          GRADLE_DIR=$(dirname "$GRADLE_FILE")
+          echo "Gradle project dir: $GRADLE_DIR"
+          cd "$GRADLE_DIR"
+
+          if [ ! -f local.properties ]; then
+            echo "sdk.dir=$ANDROID_HOME" > local.properties
+          fi
+
+          chmod +x ./gradlew || true
+          if [ -x ./gradlew ]; then
+            ./gradlew assembleDebug --stacktrace --no-daemon
+          else
+            gradle assembleDebug --stacktrace --no-daemon
+          fi
+
+    artifacts:
+      - extracted/**/build/outputs/apk/**/*.apk
+      - extracted/**/*.apk
+      - "**/*.apk"
