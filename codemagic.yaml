@@ -7,21 +7,11 @@ workflows:
       xcode: latest
       java: 17
     scripts:
-      - name: Diagnose environment
-        script: |
-          set -e
-          java -version || true
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
-          ls -la "$HOME/Library/Android/sdk" || true
-          gradle -v || true
-
-      - name: Unzip and build APK
+      - name: Unzip, auto-fix Gradle and build APK
         script: |
           set -e
           cd "$CM_BUILD_DIR"
 
-          # Подхватываем Android SDK на macOS, если переменные не заданы
           if [ -z "$ANDROID_HOME" ] && [ -d "$HOME/Library/Android/sdk" ]; then
             export ANDROID_HOME="$HOME/Library/Android/sdk"
             export ANDROID_SDK_ROOT="$ANDROID_HOME"
@@ -29,33 +19,39 @@ workflows:
 
           ZIP_FILE=$(find . -name "onyx-engine-v1.0.0-rebuild.zip" | head -n 1)
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: onyx-engine-v1.0.0-rebuild.zip not found in repo."
+            echo "ERROR: onyx-engine-v1.0.0-rebuild.zip not found."
             exit 1
           fi
 
-          echo "Found ZIP: $ZIP_FILE"
           rm -rf extracted
           mkdir -p extracted
           unzip -o "$ZIP_FILE" -d extracted
 
-          # Если внутри есть вложенные zip — распаковать и их
           for z in $(find extracted -name "*.zip"); do
-            echo "Unzipping nested $z"
             unzip -o "$z" -d "$(dirname "$z")"
           done
 
-          echo "=== Top files ==="
-          find extracted -maxdepth 5 -type f | head -n 200
-
           GRADLE_FILE=$(find extracted -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
           if [ -z "$GRADLE_FILE" ]; then
-            echo "ERROR: settings.gradle not found inside ZIP."
+            echo "ERROR: settings.gradle not found."
             exit 1
           fi
-
           GRADLE_DIR=$(dirname "$GRADLE_FILE")
-          echo "Gradle dir: $GRADLE_DIR"
           cd "$GRADLE_DIR"
+
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("app/build.gradle.kts")
+          if p.exists():
+              s = p.read_text(encoding="utf-8")
+              # чиним "is debuggable = true" -> "isDebuggable = true" и аналогичные
+              s = re.sub(r'\bis\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=',
+                         lambda m: 'is' + m.group(1)[0].upper() + m.group(1)[1:] + ' =',
+                         s)
+              p.write_text(s, encoding="utf-8")
+              print("=== PATCHED app/build.gradle.kts ===")
+              print(s)
+          PY
 
           if [ ! -f local.properties ] && [ -n "$ANDROID_HOME" ]; then
             echo "sdk.dir=$ANDROID_HOME" > local.properties
