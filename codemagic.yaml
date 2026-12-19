@@ -1,13 +1,13 @@
 workflows:
   build-apk:
-    name: Build ONYX APK from onyx-engine-v1.0.0-rebuild.zip
+    name: Build ONYX APK (Auto-Fix + Mac mini M2)
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
       xcode: latest
       java: 17
     scripts:
-      - name: Unzip, auto-fix Gradle and build APK
+      - name: Unzip and prepare
         script: |
           set -e
           cd "$CM_BUILD_DIR"
@@ -31,27 +31,167 @@ workflows:
             unzip -o "$z" -d "$(dirname "$z")"
           done
 
-          GRADLE_FILE=$(find extracted -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
-          if [ -z "$GRADLE_FILE" ]; then
-            echo "ERROR: settings.gradle not found."
-            exit 1
-          fi
-          GRADLE_DIR=$(dirname "$GRADLE_FILE")
-          cd "$GRADLE_DIR"
+      - name: Deep auto-fix project
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
 
           python3 - <<'PY'
-          import re, pathlib
-          p = pathlib.Path("app/build.gradle.kts")
-          if p.exists():
-              s = p.read_text(encoding="utf-8")
-              # чиним "is debuggable = true" -> "isDebuggable = true" и аналогичные
-              s = re.sub(r'\bis\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=',
-                         lambda m: 'is' + m.group(1)[0].upper() + m.group(1)[1:] + ' =',
-                         s)
-              p.write_text(s, encoding="utf-8")
-              print("=== PATCHED app/build.gradle.kts ===")
-              print(s)
+          import re, pathlib, shutil
+
+          root = pathlib.Path("extracted")
+          gradle_file = next(iter(list(root.rglob("settings.gradle.kts")) + list(root.rglob("settings.gradle"))), None)
+          if not gradle_file:
+              raise SystemExit("ERROR: settings.gradle not found")
+          proj = gradle_file.parent
+          print("Gradle project:", proj)
+
+          # 1) Kotlin DSL fixes in all .gradle.kts
+          for f in proj.rglob("*.gradle.kts"):
+              s = f.read_text(encoding="utf-8")
+              s2 = re.sub(r'\bis\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=',
+                          lambda m: 'is' + m.group(1)[0].upper() + m.group(1)[1:] + ' =',
+                          s)
+              if s2 != s:
+                  f.write_text(s2, encoding="utf-8")
+                  print("Patched Kotlin DSL:", f)
+
+          # 2) AndroidManifest: add android:exported="true" to activities if missing
+          manifest = proj / "app/src/main/AndroidManifest.xml"
+          if manifest.exists():
+              s = manifest.read_text(encoding="utf-8")
+              def fix_activity(m):
+                  tag = m.group(0)
+                  if "android:exported" in tag:
+                      return tag
+                  return re.sub(r'<activity\b', '<activity android:exported="true"', tag, count=1)
+              s2 = re.sub(r'<activity\b[^>]*>', fix_activity, s)
+              if s2 != s:
+                  manifest.write_text(s2, encoding="utf-8")
+                  print("Patched AndroidManifest.xml")
+
+          # 3) Force-write robust CMakeLists.txt
+          cmake_dir = proj / "engine/platform/android"
+          cmake_dir.mkdir(parents=True, exist_ok=True)
+          preinclude = cmake_dir / "onyx_preinclude.hpp"
+          preinclude.write_text("""#pragma once
+#include <cstdint>
+#include <cstddef>
+#include <cmath>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <algorithm>
+#include <vector>
+#include <string>
+#include <memory>
+#include <functional>
+#include <unordered_map>
+#include <map>
+#include <array>
+#include <chrono>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <jni.h>
+#include <android/log.h>
+#ifdef __ANDROID__
+#include <GLES3/gl3.h>
+#include <EGL/egl.h>
+#endif
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#ifndef LOGI
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "Onyx", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "Onyx", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "Onyx", __VA_ARGS__)
+#endif
+""", encoding="utf-8")
+
+          cmake_content = r'''
+cmake_minimum_required(VERSION 3.22.1)
+project(onyx CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+file(GLOB_RECURSE ONYX_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../*.c"
+)
+list(APPEND ONYX_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/JniBridge.cpp")
+list(REMOVE_DUPLICATES ONYX_SOURCES)
+
+file(GLOB_RECURSE ONYX_HEADERS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../*.h"
+)
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../..")
+foreach(_hdr ${ONYX_HEADERS})
+    get_filename_component(_dir "${_hdr}" DIRECTORY)
+    include_directories("${_dir}")
+endforeach()
+
+add_library(onyx SHARED ${ONYX_SOURCES})
+target_compile_options(onyx PRIVATE
+    -std=c++20
+    -O2
+    -Wall
+    -Wextra
+    -Wno-error=format-security
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/onyx_preinclude.hpp"
+)
+
+find_library(log-lib log)
+target_link_libraries(onyx GLESv3 EGL android ${log-lib})
+'''
+          (cmake_dir / "CMakeLists.txt").write_text(cmake_content, encoding="utf-8")
+          print("Rewrote CMakeLists.txt")
+
+          # 4) Copy shaders / dsl / assets into android assets (runtime safety)
+          assets_dst = proj / "app/src/main/assets"
+          assets_dst.mkdir(parents=True, exist_ok=True)
+
+          def copy_tree(src, dst_rel):
+              src_p = proj / src
+              if src_p.exists():
+                  dst_p = assets_dst / dst_rel
+                  dst_p.mkdir(parents=True, exist_ok=True)
+                  for item in src_p.rglob("*"):
+                      if item.is_file():
+                          rel = item.relative_to(src_p)
+                          out = dst_p / rel
+                          out.parent.mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(item, out)
+                  print("Copied assets:", src, "->", dst_p)
+
+          copy_tree("engine/render/shaders", "shaders")
+          copy_tree("app/dsl", "dsl")
+          copy_tree("assets", "assets")
+
+          # 5) Print MainActivity / JniBridge for diagnostics (first lines)
+          for rel in ["app/src/main/java/com/onyx/demo/MainActivity.kt", "engine/platform/android/JniBridge.cpp"]:
+              f = proj / rel
+              if f.exists():
+                  print(f"=== {rel} (head) ===")
+                  print("\n".join(f.read_text(encoding="utf-8", errors="ignore").splitlines()[:60]))
           PY
+
+      - name: Build APK
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+
+          if [ -z "$ANDROID_HOME" ] && [ -d "$HOME/Library/Android/sdk" ]; then
+            export ANDROID_HOME="$HOME/Library/Android/sdk"
+            export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          fi
+
+          GRADLE_FILE=$(find extracted -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+          GRADLE_DIR=$(dirname "$GRADLE_FILE")
+          cd "$GRADLE_DIR"
 
           if [ ! -f local.properties ] && [ -n "$ANDROID_HOME" ]; then
             echo "sdk.dir=$ANDROID_HOME" > local.properties
