@@ -1,15 +1,40 @@
 workflows:
   build-apk:
-    name: Build ONYX APK
+    name: Build ONYX 2.1 APK
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
       java: 17
     scripts:
-      - name: Fix and Build APK
+      - name: Unzip and Build
         script: |
           set -e
+          cd "$CM_BUILD_DIR"
+
+          if [ -z "$ANDROID_HOME" ] && [ -d "$HOME/Library/Android/sdk" ]; then
+            export ANDROID_HOME="$HOME/Library/Android/sdk"
+            export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          fi
+
+          ZIP_FILE=$(find . -maxdepth 3 -name "onyx-engine-v2.1.0-working.zip" | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: onyx-engine-v2.1.0-working.zip not found"
+            exit 1
+          fi
+
+          rm -rf work_extract
+          mkdir -p work_extract
+          unzip -o "$ZIP_FILE" -d work_extract
+
+          FIX_PY=$(find work_extract -name "fix_project.py" | head -n 1)
+          if [ -z "$FIX_PY" ]; then
+            echo "ERROR: fix_project.py not found"
+            exit 1
+          fi
+
+          cd "$(dirname "$FIX_PY")"
           python3 fix_project.py
+
     artifacts:
-      - extracted/**/*.apk
+      - work_extract/**/*.apk
       - "**/*.apk"
